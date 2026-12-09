@@ -4,8 +4,8 @@ node_modules/
 # 前端构建产物（按 README 步骤重新构建）
 client/dist/
 
-# 运行时自动生成的 SQLite 数据库
-data/*.db
+# 运行时自动生成的 SQLite 数据库（含本地备份）
+data/
 
 # 本地环境变量与日志
 .env

@@ -48,7 +48,7 @@ export const api = {
   platformOverview: () => request('/platform/overview'),
   listTickets: (params = {}) => {
     const q = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => { if (v) q.set(k, v); });
+    Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== '') q.set(k, v); });
     return request(`/tickets?${q}`);
   },
   createTicket: (body) => request('/tickets', { method: 'POST', body: JSON.stringify(body) }),

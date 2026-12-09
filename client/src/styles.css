@@ -230,7 +230,9 @@ tr.clickable:hover { background: #f8faff; }
 .overdue-tag { font-size: 11px; color: #c22e2e; background: #fdecec; padding: 2px 7px; border-radius: 5px; }
 .empty { text-align: center; padding: 50px; color: var(--muted); }
 .empty-ico { color: #c8d0dd; margin-bottom: 12px; }
-.table-footer { padding: 13px 18px; border-top: 1px solid var(--border-soft); font-size: 12px; color: var(--muted); }
+.table-footer { padding: 13px 18px; border-top: 1px solid var(--border-soft); font-size: 12px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.pager { display: flex; align-items: center; gap: 6px; }
+.pager-info { padding: 0 6px; color: var(--muted); white-space: nowrap; }
 
 .modal-mask { position: fixed; inset: 0; background: rgba(16, 24, 40, .5); display: flex; align-items: center; justify-content: center; z-index: 50; backdrop-filter: blur(2px); }
 .modal { width: 520px; background: #fff; border-radius: 15px; padding: 28px; max-height: 90vh; overflow-y: auto; box-shadow: 0 24px 60px rgba(16, 24, 40, .25); }

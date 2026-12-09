@@ -294,6 +294,7 @@ export default function App() {
   const [analytics, setAnalytics] = useState(null);
   const [staff, setStaff] = useState([]);
   const [tickets, setTickets] = useState([]);
+  const [listVersion, setListVersion] = useState(0);
   const [page, setPage] = useState(() => {
     const h = window.location.hash.replace('#', '');
     return NAV_GROUPS.some(g => g.items.some(i => i.key === h)) ? h : 'dashboard';
@@ -313,12 +314,14 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [s, t, a] = await Promise.all([api.stats(), api.listTickets({ status: statusFilter, q: keyword }), api.analytics()]);
+      // 仪表盘、超时告警与报表需要全量数据，不受工单列表的筛选条件影响
+      const [s, t, a] = await Promise.all([api.stats(), api.listTickets(), api.analytics()]);
       setStats(s); setTickets(t); setAnalytics(a);
+      setListVersion(v => v + 1);
     } catch (err) {
       if (err.message.includes('登录')) { localStorage.removeItem('ticket_token'); setUser(null); }
     }
-  }, [statusFilter, keyword]);
+  }, []);
 
   // 拉取身份与租户列表；服务端会回传刷新后的令牌（角色或租户可能已变更），及时覆盖本地旧令牌
   const loadMe = useCallback(() => api.me().then(d => {
@@ -372,7 +375,7 @@ export default function App() {
           <main className="main">
             {detailId ? <TicketDetail id={detailId} user={user} onBack={() => setDetailId(null)} onChanged={refresh} />
               : page === 'dashboard' ? <Dashboard stats={stats} analytics={analytics} tickets={tickets} user={user} onOpenTicket={setDetailId} onNavigate={go} onNew={() => setShowCreate(true)} />
-              : page === 'tickets' ? <TicketList tickets={tickets} filter={statusFilter} setFilter={setStatusFilter} keyword={keyword} setKeyword={setKeyword} staff={staff} onOpen={setDetailId} onNew={() => setShowCreate(true)} onChanged={refresh} canBatch={staffUser} />
+              : page === 'tickets' ? <TicketList filter={statusFilter} setFilter={setStatusFilter} keyword={keyword} setKeyword={setKeyword} staff={staff} onOpen={setDetailId} onNew={() => setShowCreate(true)} reloadKey={listVersion} canBatch={staffUser} />
               : page === 'overdue' ? <OverdueView tickets={overdueTickets} staff={staff} canAct={staffUser} onOpen={setDetailId} onChanged={refresh} />
               : page === 'kb' ? <KnowledgeBase user={user} />
               : page === 'customers' && staffUser ? <Customers user={user} onOpenTicket={setDetailId} />

@@ -36,11 +36,11 @@ CREATE TABLE IF NOT EXISTS tickets (
   status TEXT NOT NULL DEFAULT 'new',
   creator_id INTEGER NOT NULL,
   assignee_id INTEGER,
+  customer_id INTEGER,
   sla_due_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE INDEX IF NOT EXISTS idx_tickets_tenant_status ON tickets(tenant_id, status);
 
 CREATE TABLE IF NOT EXISTS ticket_comments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,7 +74,6 @@ CREATE TABLE IF NOT EXISTS kb_articles (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE INDEX IF NOT EXISTS idx_kb_tenant ON kb_articles(tenant_id, category);
 
 CREATE TABLE IF NOT EXISTS customers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,7 +84,6 @@ CREATE TABLE IF NOT EXISTS customers (
   phone TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE INDEX IF NOT EXISTS idx_customers_tenant ON customers(tenant_id);
 
 CREATE TABLE IF NOT EXISTS sla_policies (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,6 +94,59 @@ CREATE TABLE IF NOT EXISTS sla_policies (
   UNIQUE(tenant_id, priority)
 );
 `);
+
+// 历史工单按「创建人邮箱 = 客户邮箱」回填关联
+function linkTicketsToCustomers() {
+  db.prepare(`UPDATE tickets SET customer_id = (
+      SELECT c.id FROM customers c
+      JOIN users u ON u.email = c.email
+      WHERE u.id = tickets.creator_id AND c.tenant_id = tickets.tenant_id
+    ) WHERE customer_id IS NULL`).run();
+  // 内部员工提交的工单在客户表里没有对应记录，关联不上属于正常情况
+  const linked = Number(db.prepare('SELECT COUNT(*) n FROM tickets WHERE customer_id IS NOT NULL').get().n);
+  const total = Number(db.prepare('SELECT COUNT(*) n FROM tickets').get().n);
+  console.log(`[migrate] 工单关联客户：${linked}/${total}（其余为内部员工提交，客户表中无对应记录）`);
+}
+
+// 迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，因此单独处理
+function migrate() {
+  const cols = db.prepare('PRAGMA table_info(tickets)').all().map(c => c.name);
+  if (!cols.includes('customer_id')) {
+    db.exec('ALTER TABLE tickets ADD COLUMN customer_id INTEGER');
+    console.log('[migrate] tickets.customer_id 已添加');
+  }
+
+  linkTicketsToCustomers();
+
+  // 唯一索引要求同租户内邮箱不重复，先清理历史重复数据（保留最早的一条）
+  const dupes = db.prepare(`SELECT tenant_id, email, MIN(id) keep_id, COUNT(*) n
+    FROM customers GROUP BY tenant_id, email HAVING n > 1`).all();
+  for (const d of dupes) {
+    const removed = db.prepare('DELETE FROM customers WHERE tenant_id = ? AND email = ? AND id != ?')
+      .run(d.tenant_id, d.email, d.keep_id);
+    // 被删除客户名下的工单改挂到保留的那条
+    db.prepare('UPDATE tickets SET customer_id = ? WHERE tenant_id = ? AND customer_id NOT IN (SELECT id FROM customers WHERE tenant_id = ?)')
+      .run(d.keep_id, d.tenant_id, d.tenant_id);
+    console.log(`[migrate] 清理重复客户 ${d.email}（${removed.changes} 条）`);
+  }
+
+  // 索引放在迁移之后创建：旧库的 tickets 表可能还没有 customer_id 列
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_tickets_tenant_status ON tickets(tenant_id, status);
+    CREATE INDEX IF NOT EXISTS idx_tickets_tenant_updated ON tickets(tenant_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_tickets_tenant_assignee ON tickets(tenant_id, assignee_id);
+    CREATE INDEX IF NOT EXISTS idx_tickets_tenant_creator ON tickets(tenant_id, creator_id);
+    CREATE INDEX IF NOT EXISTS idx_tickets_tenant_customer ON tickets(tenant_id, customer_id);
+    CREATE INDEX IF NOT EXISTS idx_tickets_overdue ON tickets(tenant_id, status, sla_due_at);
+    CREATE INDEX IF NOT EXISTS idx_comments_ticket ON ticket_comments(tenant_id, ticket_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_events_ticket ON ticket_events(tenant_id, ticket_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_kb_tenant ON kb_articles(tenant_id, category);
+    CREATE INDEX IF NOT EXISTS idx_customers_tenant ON customers(tenant_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_tenant_email ON customers(tenant_id, email);
+  `);
+}
+
+migrate();
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -190,5 +241,7 @@ function seed() {
 }
 
 seed();
+// 种子数据里客户晚于工单插入，新库需要再回填一次关联
+linkTicketsToCustomers();
 
 module.exports = { db, hashPassword, verifyPassword };

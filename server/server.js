@@ -23,22 +23,109 @@ const ADMIN_ROLES = ['tenant_admin', 'platform_admin'];
 // 普通用户只能对自己的工单做「确认解决」与「重新打开」，其余流转由客服完成
 const USER_TRANSITIONS = { pending: ['closed'], closed: ['in_progress'] };
 
+// 跨域默认关闭：前端由本服务同源托管，无需 CORS。
+// 需要前后端分离部署时用 ALLOWED_ORIGIN 指定可信来源（多个用逗号分隔）。
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGIN || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+
+function corsHeaders(req) {
+  const origin = req.headers.origin;
+  if (!origin || !ALLOWED_ORIGINS.includes(origin)) return {};
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    'Vary': 'Origin'
+  };
+}
+
 function send(res, status, data) {
+  // res.req 是 Node 内置的原始请求引用，无需给每个调用点传 req
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS'
+    ...corsHeaders(res.req || {})
   });
   res.end(JSON.stringify(data));
 }
 
-async function readBody(req) {
-  let raw = '';
-  for await (const chunk of req) raw += chunk;
-  if (!raw) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
+// 请求体上限，防止超大报文耗尽内存
+const MAX_BODY_BYTES = 1024 * 1024;
+
+class BodyError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
 }
+
+async function readBody(req) {
+  const declared = Number(req.headers['content-length'] || 0);
+  if (declared > MAX_BODY_BYTES) throw new BodyError(413, '请求体过大');
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new BodyError(413, '请求体过大');
+    chunks.push(chunk);
+  }
+  if (!size) return {};
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return {}; }
+}
+
+// 统一文本清洗与长度校验，避免把超长内容写进数据库
+function text(value, max, field, { required = false } = {}) {
+  const s = String(value ?? '').trim();
+  if (required && !s) throw new BodyError(400, `${field}不能为空`);
+  if (s.length > max) throw new BodyError(400, `${field}不能超过 ${max} 个字符`);
+  return s;
+}
+
+const LIMITS = { title: 200, description: 5000, comment: 5000, kbTitle: 200, kbContent: 20000, name: 80, email: 120, company: 120, phone: 40 };
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function email(value, field = '邮箱') {
+  const s = text(value, LIMITS.email, field, { required: true }).toLowerCase();
+  if (!EMAIL_RE.test(s)) throw new BodyError(400, `${field}格式不正确`);
+  return s;
+}
+
+// 登录限流：按「IP + 邮箱」统计失败次数，连续失败过多则暂时锁定
+const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const loginAttempts = new Map();
+
+function loginKey(req, email) {
+  const ip = req.socket.remoteAddress || 'unknown';
+  return `${ip}|${email}`;
+}
+
+function checkLoginRate(req, email) {
+  const key = loginKey(req, email);
+  const rec = loginAttempts.get(key);
+  if (!rec) return null;
+  if (Date.now() - rec.first > LOGIN_WINDOW_MS) { loginAttempts.delete(key); return null; }
+  if (rec.count < LOGIN_MAX_ATTEMPTS) return null;
+  return Math.ceil((LOGIN_WINDOW_MS - (Date.now() - rec.first)) / 60000);
+}
+
+function recordLoginFailure(req, email) {
+  const key = loginKey(req, email);
+  const rec = loginAttempts.get(key);
+  if (!rec || Date.now() - rec.first > LOGIN_WINDOW_MS) {
+    loginAttempts.set(key, { count: 1, first: Date.now() });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function clearLoginFailures(req, email) {
+  loginAttempts.delete(loginKey(req, email));
+}
+
+// 定期清理过期记录，避免 Map 无限增长
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, rec] of loginAttempts) {
+    if (now - rec.first > LOGIN_WINDOW_MS) loginAttempts.delete(key);
+  }
+}, 5 * 60 * 1000).unref();
 
 function authOf(req) {
   const header = req.headers.authorization || '';
@@ -98,17 +185,19 @@ function ticketView(row, user) {
     priority: row.priority, status: row.status, statusLabel: STATUS[row.status] || row.status,
     tenantId: row.tenant_id, creatorId: row.creator_id, creatorName: row.creator_name,
     assigneeId: row.assignee_id, assigneeName: row.assignee_name,
+    customerId: row.customer_id ?? null, customerName: row.customer_name ?? null,
     slaDueAt: row.sla_due_at, isOverdue: !!isOverdue,
     commentCount: row.comment_count ?? 0,
     createdAt: row.created_at, updatedAt: row.updated_at
   };
 }
 
-const TICKET_SELECT = `SELECT t.*, u.name AS creator_name, a.name AS assignee_name,
+const TICKET_SELECT = `SELECT t.*, u.name AS creator_name, a.name AS assignee_name, cu.name AS customer_name,
   (SELECT COUNT(*) FROM ticket_comments c WHERE c.ticket_id = t.id) AS comment_count
   FROM tickets t
   LEFT JOIN users u ON u.id = t.creator_id
-  LEFT JOIN users a ON a.id = t.assignee_id`;
+  LEFT JOIN users a ON a.id = t.assignee_id
+  LEFT JOIN customers cu ON cu.id = t.customer_id AND cu.tenant_id = t.tenant_id`;
 
 async function handle(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -118,11 +207,18 @@ async function handle(req, res) {
   if (method === 'OPTIONS') return send(res, 204, {});
 
   if (method === 'POST' && p === '/api/auth/login') {
-    const { email, password } = await readBody(req);
-    const row = db.prepare('SELECT * FROM users WHERE email = ?').get(String(email || '').trim().toLowerCase());
+    const { email: rawEmail, password } = await readBody(req);
+    const mail = String(rawEmail || '').trim().toLowerCase();
+    const waitMinutes = checkLoginRate(req, mail);
+    if (waitMinutes) {
+      return send(res, 429, { error: `登录失败次数过多，请 ${waitMinutes} 分钟后再试` });
+    }
+    const row = mail ? db.prepare('SELECT * FROM users WHERE email = ?').get(mail) : null;
     if (!row || !verifyPassword(String(password || ''), row.password_hash)) {
+      if (mail) recordLoginFailure(req, mail);
       return send(res, 401, { error: '邮箱或密码错误' });
     }
+    clearLoginFailures(req, mail);
     const tenantId = row.tenant_id ?? (row.role === 'platform_admin'
       ? Number(db.prepare('SELECT id FROM tenants ORDER BY id LIMIT 1').get()?.id || 0)
       : 0);
@@ -262,12 +358,11 @@ async function handle(req, res) {
       if (!canSeeAll(user)) return send(res, 403, { error: '仅客服与管理员可创建文章' });
       const t = user.tenant_id;
       const b = await readBody(req);
-      const title = String(b.title || '').trim();
-      const content = String(b.content || '').trim();
-      if (!title || !content) return send(res, 400, { error: '标题和内容不能为空' });
+      const title = text(b.title, LIMITS.kbTitle, '标题', { required: true });
+      const content = text(b.content, LIMITS.kbContent, '内容', { required: true });
       const status = b.status === 'draft' ? 'draft' : 'published';
       const info = db.prepare(`INSERT INTO kb_articles (tenant_id, title, content, category, status, author_id) VALUES (?, ?, ?, ?, ?, ?)`)
-        .run(t, title, content, String(b.category || 'general'), status, user.id);
+        .run(t, title, content, text(b.category || 'general', 40, '分类') || 'general', status, user.id);
       return send(res, 201, { id: Number(info.lastInsertRowid) });
     }
 
@@ -285,11 +380,11 @@ async function handle(req, res) {
       if (method === 'PATCH') {
         if (!canSeeAll(user)) return send(res, 403, { error: '无权限编辑文章' });
         const b = await readBody(req);
-        const title = b.title !== undefined ? String(b.title).trim() : row.title;
-        const content = b.content !== undefined ? String(b.content).trim() : row.content;
-        if (!title || !content) return send(res, 400, { error: '标题和内容不能为空' });
+        const title = b.title !== undefined ? text(b.title, LIMITS.kbTitle, '标题', { required: true }) : row.title;
+        const content = b.content !== undefined ? text(b.content, LIMITS.kbContent, '内容', { required: true }) : row.content;
+        const category = b.category !== undefined ? (text(b.category, 40, '分类') || row.category) : row.category;
         db.prepare(`UPDATE kb_articles SET title = ?, content = ?, category = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`)
-          .run(title, content, b.category || row.category, b.status || row.status, id, t);
+          .run(title, content, category, b.status || row.status, id, t);
         return send(res, 200, { ok: true });
       }
       if (method === 'DELETE') {
@@ -308,14 +403,15 @@ async function handle(req, res) {
       if (q) { sql += ' AND (c.name LIKE ? OR c.company LIKE ? OR c.email LIKE ?)'; params.push(`%${q}%`, `%${q}%`, `%${q}%`); }
       sql += ' ORDER BY c.created_at DESC';
       const rows = db.prepare(sql).all(...params);
+      // 工单已通过 customer_id 外键关联，无需再按邮箱反查
       const stat = db.prepare(`SELECT
         COUNT(*) total,
         SUM(CASE WHEN status != 'closed' THEN 1 ELSE 0 END) open_n,
         SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) closed_n,
         MAX(updated_at) last_at
-        FROM tickets WHERE tenant_id = ? AND creator_id IN (SELECT id FROM users WHERE email = ?)`);
+        FROM tickets WHERE tenant_id = ? AND customer_id = ?`);
       return send(res, 200, rows.map(r => {
-        const s = stat.get(t, r.email) || {};
+        const s = stat.get(t, r.id) || {};
         return {
           id: r.id, name: r.name, email: r.email, company: r.company, phone: r.phone,
           ticketCount: Number(s.total || 0), openCount: Number(s.open_n || 0), closedCount: Number(s.closed_n || 0),
@@ -331,8 +427,8 @@ async function handle(req, res) {
       const c = db.prepare('SELECT * FROM customers WHERE id = ? AND tenant_id = ?').get(id, t);
       if (!c) return send(res, 404, { error: '客户不存在' });
       const tickets = db.prepare(`${TICKET_SELECT}
-        WHERE t.tenant_id = ? AND t.creator_id IN (SELECT id FROM users WHERE email = ?)
-        ORDER BY t.updated_at DESC`).all(t, c.email).map(r => ticketView(r, user));
+        WHERE t.tenant_id = ? AND t.customer_id = ?
+        ORDER BY t.updated_at DESC`).all(t, c.id).map(r => ticketView(r, user));
       const byStatus = {};
       tickets.forEach(k => { byStatus[k.status] = (byStatus[k.status] || 0) + 1; });
       return send(res, 200, {
@@ -354,11 +450,16 @@ async function handle(req, res) {
       const c = db.prepare('SELECT * FROM customers WHERE id = ? AND tenant_id = ?').get(id, t);
       if (!c) return send(res, 404, { error: '客户不存在' });
       const b = await readBody(req);
-      const name = String(b.name ?? c.name).trim();
-      const email = String(b.email ?? c.email).trim().toLowerCase();
-      if (!name || !email) return send(res, 400, { error: '姓名和邮箱不能为空' });
+      const name = text(b.name ?? c.name, LIMITS.name, '姓名', { required: true });
+      const mail = email(b.email ?? c.email);
+      const dup = db.prepare('SELECT id FROM customers WHERE tenant_id = ? AND email = ? AND id != ?').get(t, mail, id);
+      if (dup) return send(res, 409, { error: '该邮箱已存在于本租户客户中' });
       db.prepare('UPDATE customers SET name = ?, email = ?, company = ?, phone = ? WHERE id = ? AND tenant_id = ?')
-        .run(name, email, String(b.company ?? c.company), String(b.phone ?? c.phone), id, t);
+        .run(name, mail, text(b.company ?? c.company, LIMITS.company, '公司'), text(b.phone ?? c.phone, LIMITS.phone, '电话'), id, t);
+      // 邮箱变更后，把该邮箱用户提交但尚未关联的工单补挂到这个客户
+      db.prepare(`UPDATE tickets SET customer_id = ? WHERE tenant_id = ? AND customer_id IS NULL
+        AND creator_id IN (SELECT id FROM users WHERE email = ?)`)
+        .run(id, t, mail);
       return send(res, 200, { ok: true });
     }
 
@@ -375,12 +476,18 @@ async function handle(req, res) {
     if (method === 'POST' && p === '/api/customers') {
       if (!canSeeAll(user)) return send(res, 403, { error: '仅客服与管理员可新增客户' });
       const b = await readBody(req);
-      const name = String(b.name || '').trim();
-      const email = String(b.email || '').trim().toLowerCase();
-      if (!name || !email) return send(res, 400, { error: '姓名和邮箱不能为空' });
+      const name = text(b.name, LIMITS.name, '姓名', { required: true });
+      const mail = email(b.email);
+      const dup = db.prepare('SELECT id FROM customers WHERE tenant_id = ? AND email = ?').get(user.tenant_id, mail);
+      if (dup) return send(res, 409, { error: '该邮箱已存在于本租户客户中' });
       const info = db.prepare('INSERT INTO customers (tenant_id, name, email, company, phone) VALUES (?, ?, ?, ?, ?)')
-        .run(user.tenant_id, name, email, String(b.company || ''), String(b.phone || ''));
-      return send(res, 201, { id: Number(info.lastInsertRowid) });
+        .run(user.tenant_id, name, mail, text(b.company, LIMITS.company, '公司'), text(b.phone, LIMITS.phone, '电话'));
+      const id = Number(info.lastInsertRowid);
+      // 新建客户时，把该邮箱用户已提交的工单关联过来
+      db.prepare(`UPDATE tickets SET customer_id = ? WHERE tenant_id = ?
+        AND customer_id IS NULL AND creator_id IN (SELECT id FROM users WHERE email = ?)`)
+        .run(id, user.tenant_id, mail);
+      return send(res, 201, { id });
     }
 
     if (method === 'GET' && p === '/api/members') {
@@ -422,8 +529,10 @@ async function handle(req, res) {
       const b = await readBody(req);
       const upd = db.prepare('UPDATE sla_policies SET response_hours = ?, resolve_hours = ? WHERE tenant_id = ? AND priority = ?');
       for (const [priority, v] of Object.entries(b)) {
+        if (!SLA_HOURS[priority]) return send(res, 400, { error: `未知的优先级：${priority}` });
         const rh = Number(v.responseHours), sh = Number(v.resolveHours);
         if (!(rh > 0) || !(sh > 0)) return send(res, 400, { error: `${priority} 的时限必须为正整数` });
+        if (rh > 720 || sh > 8760) return send(res, 400, { error: `${priority} 的时限超出允许范围` });
         upd.run(Math.round(rh), Math.round(sh), user.tenant_id, priority);
       }
       return send(res, 200, { ok: true });
@@ -477,7 +586,7 @@ async function handle(req, res) {
         trend.push({ date: d, created: rawTrend[d] || 0, closed: rawClosed[d] || 0 });
       }
       const topCustomers = db.prepare(`SELECT c.id, c.name, c.company, COUNT(*) n
-        FROM tickets tk JOIN users u ON u.id = tk.creator_id JOIN customers c ON c.email = u.email AND c.tenant_id = tk.tenant_id
+        FROM tickets tk JOIN customers c ON c.id = tk.customer_id AND c.tenant_id = tk.tenant_id
         WHERE ${scope} GROUP BY c.id ORDER BY n DESC LIMIT 8`).all(t)
         .map(r => ({ id: r.id, name: r.name, company: r.company, count: Number(r.n) }));
       return send(res, 200, {
@@ -501,30 +610,60 @@ async function handle(req, res) {
       const t = user.tenant_id;
       const status = url.searchParams.get('status');
       const q = (url.searchParams.get('q') || '').trim();
-      let sql = `${TICKET_SELECT} WHERE t.tenant_id = ?`;
+      // 排序字段用白名单映射，绝不把前端输入直接拼进 SQL
+      const SORT_COLUMNS = {
+        id: 't.id', priority: 't.priority', createdAt: 't.created_at',
+        updatedAt: 't.updated_at', slaDueAt: 't.sla_due_at'
+      };
+      const sortKey = SORT_COLUMNS[url.searchParams.get('sort')] ? url.searchParams.get('sort') : 'updatedAt';
+      const sortDir = url.searchParams.get('dir') === 'asc' ? 'ASC' : 'DESC';
+      let where = ' WHERE t.tenant_id = ?';
       const params = [t];
       if (status === 'overdue') {
-        sql += " AND t.status != 'closed' AND t.sla_due_at IS NOT NULL AND t.sla_due_at < datetime('now')";
-      } else if (status && STATUS[status]) { sql += ' AND t.status = ?'; params.push(status); }
-      if (!canSeeAll(user)) { sql += ' AND t.creator_id = ?'; params.push(user.id); }
-      if (q) { sql += ' AND (t.title LIKE ? OR t.description LIKE ?)'; params.push(`%${q}%`, `%${q}%`); }
-      sql += ' ORDER BY t.updated_at DESC';
-      const rows = db.prepare(sql).all(...params);
-      return send(res, 200, rows.map(r => ticketView(r, user)));
+        where += " AND t.status != 'closed' AND t.sla_due_at IS NOT NULL AND t.sla_due_at < datetime('now')";
+      } else if (status && STATUS[status]) { where += ' AND t.status = ?'; params.push(status); }
+      if (!canSeeAll(user)) { where += ' AND t.creator_id = ?'; params.push(user.id); }
+      if (q) { where += ' AND (t.title LIKE ? OR t.description LIKE ?)'; params.push(`%${q}%`, `%${q}%`); }
+
+      // 不传 page 时保持返回完整数组，仪表盘/超时/报表等调用方无需改动
+      const pageParam = url.searchParams.get('page');
+      if (!pageParam) {
+        const rows = db.prepare(`${TICKET_SELECT}${where} ORDER BY ${SORT_COLUMNS[sortKey]} ${sortDir}`).all(...params);
+        return send(res, 200, rows.map(r => ticketView(r, user)));
+      }
+      const pageSize = Math.min(100, Math.max(5, Number(url.searchParams.get('pageSize')) || 20));
+      const total = Number(db.prepare(`SELECT COUNT(*) n FROM tickets t${where}`).get(...params).n);
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(totalPages, Math.max(1, Number(pageParam) || 1));
+      const rows = db.prepare(`${TICKET_SELECT}${where} ORDER BY ${SORT_COLUMNS[sortKey]} ${sortDir}, t.id DESC LIMIT ? OFFSET ?`)
+        .all(...params, pageSize, (page - 1) * pageSize);
+      return send(res, 200, {
+        items: rows.map(r => ticketView(r, user)),
+        total, page, pageSize, totalPages
+      });
     }
 
     if (method === 'POST' && p === '/api/tickets') {
       const t = user.tenant_id;
       const b = await readBody(req);
-      const title = String(b.title || '').trim();
-      if (!title) return send(res, 400, { error: '标题不能为空' });
+      const title = text(b.title, LIMITS.title, '标题', { required: true });
+      const description = text(b.description, LIMITS.description, '描述');
       const priority = SLA_HOURS[b.priority] ? b.priority : 'normal';
-      const category = String(b.category || 'general').trim() || 'general';
+      const category = text(b.category || 'general', 40, '分类') || 'general';
       const due = new Date(Date.now() + SLA_HOURS[priority] * 3600 * 1000).toISOString();
+      // 关联客户：优先用显式传入的 customerId，否则按创建人邮箱匹配本租户客户
+      let customerId = null;
+      if (b.customerId) {
+        const c = db.prepare('SELECT id FROM customers WHERE id = ? AND tenant_id = ?').get(Number(b.customerId), t);
+        if (!c) return send(res, 400, { error: '关联的客户不存在' });
+        customerId = c.id;
+      } else {
+        customerId = db.prepare('SELECT id FROM customers WHERE tenant_id = ? AND email = ?').get(t, user.email)?.id ?? null;
+      }
       const info = db.prepare(`INSERT INTO tickets
-        (tenant_id, title, description, category, priority, status, creator_id, sla_due_at)
-        VALUES (?, ?, ?, ?, ?, 'new', ?, ?)`)
-        .run(t, title, String(b.description || ''), category, priority, user.id, due);
+        (tenant_id, title, description, category, priority, status, creator_id, customer_id, sla_due_at)
+        VALUES (?, ?, ?, ?, ?, 'new', ?, ?, ?)`)
+        .run(t, title, description, category, priority, user.id, customerId, due);
       const id = Number(info.lastInsertRowid);
       logEvent(t, id, 'created', '工单创建', user.id);
       return send(res, 201, { id });
@@ -583,8 +722,7 @@ async function handle(req, res) {
       const t = user.tenant_id;
       const id = Number(commentMatch[1]);
       const b = await readBody(req);
-      const content = String(b.content || '').trim();
-      if (!content) return send(res, 400, { error: '回复内容不能为空' });
+      const content = text(b.content, LIMITS.comment, '回复内容', { required: true });
       const ticket = db.prepare('SELECT id, creator_id FROM tickets WHERE id = ? AND tenant_id = ?').get(id, t);
       if (!ticket || !canAccessTicket(user, ticket)) return send(res, 404, { error: '工单不存在或无权访问' });
       const isInternal = b.isInternal && canSeeAll(user) ? 1 : 0;
@@ -635,6 +773,10 @@ async function handle(req, res) {
 
 http.createServer((req, res) => {
   handle(req, res).catch(err => {
+    if (err instanceof BodyError) {
+      if (!res.headersSent) send(res, err.status, { error: err.message });
+      return;
+    }
     console.error(err);
     if (!res.headersSent) send(res, 500, { error: '服务器内部错误' });
   });

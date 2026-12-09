@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from './api.js';
-import { useToast, Icon, StatusBadge, PriorityTag, STATUS_LABEL, STATUS_ORDER, PRIORITY_ORDER, CATEGORY_LABEL, fmt } from './shared.jsx';
+import { useToast, Icon, StatusBadge, PriorityTag, STATUS_LABEL, STATUS_ORDER, CATEGORY_LABEL, fmt } from './shared.jsx';
 
 function BatchBar({ selected, staff, onClear, onDone }) {
   const toast = useToast();
@@ -39,26 +39,39 @@ function BatchBar({ selected, staff, onClear, onDone }) {
   );
 }
 
-export function TicketList({ tickets, filter, setFilter, keyword, setKeyword, staff, onOpen, onNew, onChanged, canBatch }) {
-  const [sortKey, setSortKey] = useState(null);
+export function TicketList({ filter, setFilter, keyword, setKeyword, staff, onOpen, onNew, reloadKey, canBatch }) {
+  const [sortKey, setSortKey] = useState('updatedAt');
   const [sortDir, setSortDir] = useState('desc');
   const [selected, setSelected] = useState([]);
+  const [data, setData] = useState({ items: [], total: 0, page: 1, pageSize: 10, totalPages: 1 });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [page, setPage] = useState(1);
+  const [tick, setTick] = useState(0);
 
-  useEffect(() => { setSelected([]); }, [filter, keyword]);
+  // 搜索词变化时回到第一页，并做防抖，避免每个字符都打一次接口
+  useEffect(() => { setPage(1); }, [filter, keyword, sortKey, sortDir]);
+  useEffect(() => { setSelected([]); }, [filter, keyword, page, sortKey, sortDir]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    const timer = setTimeout(() => {
+      api.listTickets({ status: filter, q: keyword, page, pageSize: 10, sort: sortKey, dir: sortDir })
+        .then(d => { if (!cancelled) { setData(d); setError(''); } })
+        .catch(err => { if (!cancelled) setError(err.message); })
+        .finally(() => { if (!cancelled) setLoading(false); });
+    }, keyword ? 250 : 0);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [filter, keyword, page, sortKey, sortDir, reloadKey, tick]);
 
   function toggleSort(key) {
     if (sortKey === key) setSortDir(sortDir === 'asc' ? 'desc' : 'asc');
-    else { setSortKey(key); setSortDir('asc'); }
+    else { setSortKey(key); setSortDir('desc'); }
   }
-  const sorted = [...tickets].sort((a, b) => {
-    if (!sortKey) return 0;
-    let av, bv;
-    if (sortKey === 'priority') { av = PRIORITY_ORDER[a.priority]; bv = PRIORITY_ORDER[b.priority]; }
-    else if (sortKey === 'id') { av = a.id; bv = b.id; }
-    else { av = new Date(a[sortKey]?.replace(' ', 'T') || 0).getTime(); bv = new Date(b[sortKey]?.replace(' ', 'T') || 0).getTime(); }
-    return sortDir === 'asc' ? av - bv : bv - av;
-  });
-  const allChecked = sorted.length > 0 && selected.length === sorted.length;
+
+  const list = data.items || [];
+  const allChecked = list.length > 0 && selected.length === list.length;
   const filterOptions = [{ key: '', label: '全部' }, ...STATUS_ORDER.map(k => ({ key: k, label: STATUS_LABEL[k] }))];
 
   return (
@@ -68,7 +81,7 @@ export function TicketList({ tickets, filter, setFilter, keyword, setKeyword, st
         <button className="btn-primary" onClick={onNew}><Icon name="plus" size={16} /> 新建工单</button>
       </div>
 
-      {canBatch && selected.length > 0 && <BatchBar selected={selected} staff={staff} onClear={() => setSelected([])} onDone={() => { setSelected([]); onChanged(); }} />}
+      {canBatch && selected.length > 0 && <BatchBar selected={selected} staff={staff} onClear={() => setSelected([])} onDone={() => { setSelected([]); setPage(1); setTick(x => x + 1); }} />}
 
       <div className="panel">
         <div className="toolbar">
@@ -76,13 +89,14 @@ export function TicketList({ tickets, filter, setFilter, keyword, setKeyword, st
           <div className="filter-tabs">
             {filterOptions.map(s => <button key={s.key} className={filter === s.key ? 'tab active' : 'tab'} onClick={() => setFilter(s.key)}>{s.label}</button>)}
           </div>
-          {sortKey && <button className="sort-clear" onClick={() => setSortKey(null)}><Icon name="close" size={13} /> 清除排序</button>}
+          {sortKey !== 'updatedAt' && <button className="sort-clear" onClick={() => { setSortKey('updatedAt'); setSortDir('desc'); }}><Icon name="close" size={13} /> 清除排序</button>}
         </div>
+        {error && <div className="error-box" style={{ margin: '0 20px 12px' }}>{error}</div>}
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
-                {canBatch && <th className="th-check"><input type="checkbox" checked={allChecked} onChange={() => setSelected(allChecked ? [] : sorted.map(t => t.id))} /></th>}
+                {canBatch && <th className="th-check"><input type="checkbox" checked={allChecked} onChange={() => setSelected(allChecked ? [] : list.map(t => t.id))} /></th>}
                 <th className="sortable" onClick={() => toggleSort('id')}>编号 <Icon name="sort" size={13} /></th>
                 <th>标题</th><th>分类</th>
                 <th className="sortable" onClick={() => toggleSort('priority')}>优先级 <Icon name="sort" size={13} /></th>
@@ -91,8 +105,8 @@ export function TicketList({ tickets, filter, setFilter, keyword, setKeyword, st
               </tr>
             </thead>
             <tbody>
-              {sorted.length === 0 && <tr><td colSpan={canBatch ? 9 : 8}><div className="empty"><div className="empty-ico"><Icon name="inbox" size={40} /></div><div>暂无符合条件的工单</div>{filter && <button className="btn-ghost sm" style={{ marginTop: 14 }} onClick={() => setFilter('')}>查看全部</button>}</div></td></tr>}
-              {sorted.map(t => (
+              {list.length === 0 && !loading && <tr><td colSpan={canBatch ? 9 : 8}><div className="empty"><div className="empty-ico"><Icon name="inbox" size={40} /></div><div>暂无符合条件的工单</div>{filter && <button className="btn-ghost sm" style={{ marginTop: 14 }} onClick={() => setFilter('')}>查看全部</button>}</div></td></tr>}
+              {list.map(t => (
                 <tr key={t.id} className={`clickable ${selected.includes(t.id) ? 'row-selected' : ''}`}>
                   {canBatch && <td className="td-check" onClick={e => e.stopPropagation()}><input type="checkbox" checked={selected.includes(t.id)} onChange={() => setSelected(s => s.includes(t.id) ? s.filter(x => x !== t.id) : [...s, t.id])} /></td>}
                   <td className="mono" onClick={() => onOpen(t.id)}>#{t.id}</td>
@@ -108,7 +122,18 @@ export function TicketList({ tickets, filter, setFilter, keyword, setKeyword, st
             </tbody>
           </table>
         </div>
-        <div className="table-footer">共 {sorted.length} 条{selected.length > 0 && ` · 已选 ${selected.length} 条`}</div>
+        <div className="table-footer">
+          <span>共 {data.total} 条{selected.length > 0 && ` · 已选 ${selected.length} 条`}{loading && ' · 加载中...'}</span>
+          {data.totalPages > 1 && (
+            <div className="pager">
+              <button className="btn-ghost sm" disabled={page <= 1} onClick={() => setPage(1)}>首页</button>
+              <button className="btn-ghost sm" disabled={page <= 1} onClick={() => setPage(p => p - 1)}>上一页</button>
+              <span className="pager-info">第 {data.page} / {data.totalPages} 页</span>
+              <button className="btn-ghost sm" disabled={page >= data.totalPages} onClick={() => setPage(p => p + 1)}>下一页</button>
+              <button className="btn-ghost sm" disabled={page >= data.totalPages} onClick={() => setPage(data.totalPages)}>末页</button>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
