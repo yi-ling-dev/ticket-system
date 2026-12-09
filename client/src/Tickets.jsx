@@ -110,7 +110,7 @@ export function TicketList({ filter, setFilter, keyword, setKeyword, staff, onOp
                 <tr key={t.id} className={`clickable ${selected.includes(t.id) ? 'row-selected' : ''}`}>
                   {canBatch && <td className="td-check" onClick={e => e.stopPropagation()}><input type="checkbox" checked={selected.includes(t.id)} onChange={() => setSelected(s => s.includes(t.id) ? s.filter(x => x !== t.id) : [...s, t.id])} /></td>}
                   <td className="mono" onClick={() => onOpen(t.id)}>#{t.id}</td>
-                  <td onClick={() => onOpen(t.id)}><div className="ticket-title">{t.title}</div>{t.isOverdue && <span className="overdue-tag">SLA 超时</span>}</td>
+                  <td onClick={() => onOpen(t.id)}><div className="ticket-title">{t.title}</div>{t.isOverdue && <span className="overdue-tag">SLA 超时</span>}{!t.isOverdue && t.isResponseOverdue && <span className="overdue-tag">首响超时</span>}</td>
                   <td onClick={() => onOpen(t.id)}>{CATEGORY_LABEL[t.category] || t.category}</td>
                   <td onClick={() => onOpen(t.id)}><PriorityTag p={t.priority} /></td>
                   <td onClick={() => onOpen(t.id)}><StatusBadge status={t.status} label={t.statusLabel} /></td>

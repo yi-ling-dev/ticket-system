@@ -116,7 +116,30 @@ function migrate() {
     console.log('[migrate] tickets.customer_id 已添加');
   }
 
+  // 每个租户都要有四档 SLA 策略：缺失会导致建单时算不出截止时间，也会让设置页出现空输入框
+  const DEFAULT_SLA = { urgent: [1, 2], high: [2, 8], normal: [8, 24], low: [24, 72] };
+  const insSla = db.prepare('INSERT OR IGNORE INTO sla_policies (tenant_id, priority, response_hours, resolve_hours) VALUES (?, ?, ?, ?)');
+  let slaAdded = 0;
+  for (const t of db.prepare('SELECT id FROM tenants').all()) {
+    for (const [p, [rh, sh]] of Object.entries(DEFAULT_SLA)) {
+      slaAdded += Number(insSla.run(t.id, p, rh, sh).changes);
+    }
+  }
+  // 清理历史脏数据：时限必须是不小于 1 的整数，且响应时限不大于解决时限
+  const fixedSla = db.prepare(`UPDATE sla_policies SET
+      response_hours = MAX(1, MIN(response_hours, resolve_hours)),
+      resolve_hours = MAX(1, resolve_hours)
+    WHERE response_hours < 1 OR resolve_hours < 1 OR response_hours > resolve_hours`).run();
+  if (slaAdded) console.log(`[migrate] 补齐 SLA 策略：${slaAdded} 条`);
+  if (fixedSla.changes) console.log(`[migrate] 修正非法 SLA 时限：${fixedSla.changes} 条`);
+
   linkTicketsToCustomers();
+
+  // 清理悬空引用：历史上手工删过客户，工单 customer_id 仍指向已不存在的记录
+  const dangling = db.prepare(`UPDATE tickets SET customer_id = NULL
+    WHERE customer_id IS NOT NULL
+      AND customer_id NOT IN (SELECT id FROM customers)`).run();
+  if (dangling.changes) console.log(`[migrate] 清理悬空客户引用：${dangling.changes} 条工单`);
 
   // 唯一索引要求同租户内邮箱不重复，先清理历史重复数据（保留最早的一条）
   const dupes = db.prepare(`SELECT tenant_id, email, MIN(id) keep_id, COUNT(*) n

@@ -232,6 +232,7 @@ function TicketDetail({ id, user, onBack, onChanged }) {
               <div><span>处理人</span><b>{t.assigneeName || '未分派'}</b></div>
               <div><span>创建时间</span><b>{fmt(t.createdAt)}</b></div>
               <div><span>SLA 截止</span><b className={t.isOverdue ? 'danger-text' : ''}>{fmt(t.slaDueAt)}{t.isOverdue ? ' · 已超时' : ''}</b></div>
+              <div><span>首次响应</span><b className={t.isResponseOverdue ? 'danger-text' : ''}>{fmt(t.responseDueAt)}{t.isResponseOverdue ? ' · 已超时' : ''}</b></div>
             </div>
             <div className="desc-block"><div className="side-label">问题描述</div><p>{t.description || '（无描述）'}</p></div>
           </div>
@@ -360,6 +361,23 @@ export default function App() {
   useEffect(() => {
     if (user && !canAccessPage(user.role, page)) { setPage('dashboard'); setDetailId(null); window.location.hash = 'dashboard'; }
   }, [user, page]);
+
+  // 监听 hashchange：浏览器前进/后退、手动改地址栏都能正确切换页面。
+  // 只在初始化时读一次 hash 的话，后退按钮会「没反应」。
+  useEffect(() => {
+    function onHashChange() {
+      const h = window.location.hash.replace('#', '');
+      setDetailId(null);
+      if (NAV_GROUPS.some(g => g.items.some(i => i.key === h))) { setPage(h); return; }
+      // 非法或空 hash：回落到仪表盘，并把地址栏同步改回来。
+      // 用 replaceState 而不是直接改 location.hash：后者会新增一条历史记录并清空「前进」栈，
+      // 导致用户后退到空 hash 后再也无法前进回去。
+      setPage('dashboard');
+      if (h !== 'dashboard') window.history.replaceState(null, '', '#dashboard');
+    }
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   async function switchTenant(id) {
     try {

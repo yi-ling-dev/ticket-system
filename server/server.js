@@ -17,7 +17,6 @@ const TRANSITIONS = {
   pending: ['in_progress', 'closed'],
   closed: ['in_progress']
 };
-const SLA_HOURS = { urgent: 2, high: 8, normal: 24, low: 72 };
 const STAFF_ROLES = ['agent', 'tenant_admin', 'platform_admin'];
 const ADMIN_ROLES = ['tenant_admin', 'platform_admin'];
 // 普通用户只能对自己的工单做「确认解决」与「重新打开」，其余流转由客服完成
@@ -192,8 +191,34 @@ function logEvent(tenantId, ticketId, action, detail, actorId) {
     .run(tenantId, ticketId, action, detail, actorId, nowIso());
 }
 
+// SLA 策略以 sla_policies 表为准，设置页修改后立即对新建工单生效。
+// 表里缺失某个优先级时按默认值补齐，避免老租户或异常数据导致建单失败。
+const DEFAULT_SLA = { urgent: [1, 2], high: [2, 8], normal: [8, 24], low: [24, 72] };
+const PRIORITIES = Object.keys(DEFAULT_SLA);
+
+function slaPolicy(tenantId, priority) {
+  let row = db.prepare('SELECT response_hours, resolve_hours FROM sla_policies WHERE tenant_id = ? AND priority = ?')
+    .get(tenantId, priority);
+  if (!row) {
+    const [rh, sh] = DEFAULT_SLA[priority];
+    db.prepare('INSERT OR IGNORE INTO sla_policies (tenant_id, priority, response_hours, resolve_hours) VALUES (?, ?, ?, ?)')
+      .run(tenantId, priority, rh, sh);
+    row = { response_hours: rh, resolve_hours: sh };
+  }
+  return { responseHours: Number(row.response_hours), resolveHours: Number(row.resolve_hours) };
+}
+
 function ticketView(row, user) {
-  const isOverdue = row.sla_due_at && new Date(row.sla_due_at) < new Date() && row.status !== 'closed';
+  const now = Date.now();
+  const isOverdue = row.sla_due_at && new Date(row.sla_due_at).getTime() < now && row.status !== 'closed';
+  // 首次响应时限：创建后 response_hours 内必须有客服的公开回复
+  const responseDueAt = row.created_at && row.response_hours != null
+    ? new Date(new Date(row.created_at).getTime() + Number(row.response_hours) * 3600000).toISOString()
+    : null;
+  const isResponseOverdue = !!responseDueAt && !row.first_response_at
+    && new Date(responseDueAt).getTime() < now && row.status !== 'closed';
+  // 普通用户不能通过评论数推断出「存在隐藏的内部备注」，只统计公开回复
+  const commentCount = canSeeAll(user) ? (row.comment_count ?? 0) : (row.public_comment_count ?? 0);
   return {
     id: row.id, title: row.title, description: row.description, category: row.category,
     priority: row.priority, status: row.status, statusLabel: STATUS[row.status] || row.status,
@@ -201,17 +226,24 @@ function ticketView(row, user) {
     assigneeId: row.assignee_id, assigneeName: row.assignee_name,
     customerId: row.customer_id ?? null, customerName: row.customer_name ?? null,
     slaDueAt: iso(row.sla_due_at), isOverdue: !!isOverdue,
-    commentCount: row.comment_count ?? 0,
+    responseDueAt, isResponseOverdue,
+    commentCount,
     createdAt: iso(row.created_at), updatedAt: iso(row.updated_at)
   };
 }
 
 const TICKET_SELECT = `SELECT t.*, u.name AS creator_name, a.name AS assignee_name, cu.name AS customer_name,
-  (SELECT COUNT(*) FROM ticket_comments c WHERE c.ticket_id = t.id) AS comment_count
+  sp.response_hours AS response_hours,
+  (SELECT COUNT(*) FROM ticket_comments c WHERE c.ticket_id = t.id) AS comment_count,
+  (SELECT COUNT(*) FROM ticket_comments c WHERE c.ticket_id = t.id AND c.is_internal = 0) AS public_comment_count,
+  (SELECT MIN(c.created_at) FROM ticket_comments c JOIN users cu2 ON cu2.id = c.author_id
+     WHERE c.ticket_id = t.id AND c.is_internal = 0
+       AND cu2.role IN ('agent','tenant_admin','platform_admin')) AS first_response_at
   FROM tickets t
   LEFT JOIN users u ON u.id = t.creator_id
   LEFT JOIN users a ON a.id = t.assignee_id
-  LEFT JOIN customers cu ON cu.id = t.customer_id AND cu.tenant_id = t.tenant_id`;
+  LEFT JOIN customers cu ON cu.id = t.customer_id AND cu.tenant_id = t.tenant_id
+  LEFT JOIN sla_policies sp ON sp.tenant_id = t.tenant_id AND sp.priority = t.priority`;
 
 async function handle(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -333,7 +365,7 @@ async function handle(req, res) {
       let assigneeId = null;
       if (b.assigneeId) {
         const staff = db.prepare("SELECT id FROM users WHERE id = ? AND tenant_id = ? AND role IN ('agent','tenant_admin')").get(Number(b.assigneeId), t);
-        if (!staff) return send(res, 400, { error: '指派对象不是本租户成员' });
+        if (!staff) return send(res, 400, { error: '只能指派给本租户的客服坐席或管理员' });
         assigneeId = staff.id;
       }
       if (!wantStatus && !assigneeId) return send(res, 400, { error: '请选择要变更的状态或处理人' });
@@ -502,7 +534,10 @@ async function handle(req, res) {
       const id = Number(p.split('/').pop());
       const info = db.prepare('DELETE FROM customers WHERE id = ? AND tenant_id = ?').run(id, t);
       if (!info.changes) return send(res, 404, { error: '客户不存在' });
-      return send(res, 200, { ok: true });
+      // 解绑工单：customer_id 没有外键约束，不清掉会留下指向已删除客户的悬空引用，
+      // 导致工单列表关联不到客户、报表按客户统计永久丢失归属
+      const unlinked = db.prepare('UPDATE tickets SET customer_id = NULL WHERE tenant_id = ? AND customer_id = ?').run(t, id);
+      return send(res, 200, { ok: true, unlinkedTickets: Number(unlinked.changes) });
     }
 
 
@@ -551,6 +586,8 @@ async function handle(req, res) {
 
     if (method === 'GET' && p === '/api/settings/sla') {
       if (!isAdmin(user)) return send(res, 403, { error: '仅管理员可查看 SLA 策略' });
+      // 顺带补齐缺失的优先级行，前端表单不会出现空输入框
+      PRIORITIES.forEach(pr => slaPolicy(user.tenant_id, pr));
       const rows = db.prepare('SELECT priority, response_hours, resolve_hours FROM sla_policies WHERE tenant_id = ?').all(user.tenant_id);
       const out = {};
       rows.forEach(r => { out[r.priority] = { responseHours: r.response_hours, resolveHours: r.resolve_hours }; });
@@ -562,11 +599,16 @@ async function handle(req, res) {
       const b = await readBody(req);
       const upd = db.prepare('UPDATE sla_policies SET response_hours = ?, resolve_hours = ? WHERE tenant_id = ? AND priority = ?');
       for (const [priority, v] of Object.entries(b)) {
-        if (!SLA_HOURS[priority]) return send(res, 400, { error: `未知的优先级：${priority}` });
-        const rh = Number(v.responseHours), sh = Number(v.resolveHours);
-        if (!(rh > 0) || !(sh > 0)) return send(res, 400, { error: `${priority} 的时限必须为正整数` });
-        if (rh > 720 || sh > 8760) return send(res, 400, { error: `${priority} 的时限超出允许范围` });
-        upd.run(Math.round(rh), Math.round(sh), user.tenant_id, priority);
+        if (!PRIORITIES.includes(priority)) return send(res, 400, { error: `未知的优先级：${priority}` });
+        const rh = Number(v?.responseHours), sh = Number(v?.resolveHours);
+        if (!Number.isFinite(rh) || !Number.isFinite(sh)) return send(res, 400, { error: `${priority} 的时限必须为数字` });
+        // 先取整再校验：0.4 这类小数通过 >0 判断后会被 Math.round 落成 0
+        const r = Math.round(rh), s = Math.round(sh);
+        if (r < 1 || s < 1) return send(res, 400, { error: `${priority} 的时限必须为不小于 1 的整数` });
+        if (r > 720 || s > 8760) return send(res, 400, { error: `${priority} 的时限超出允许范围` });
+        if (r > s) return send(res, 400, { error: `${priority} 的响应时限不能大于解决时限` });
+        slaPolicy(user.tenant_id, priority); // 缺失时先补默认行，保证 UPDATE 命中
+        upd.run(r, s, user.tenant_id, priority);
       }
       return send(res, 200, { ok: true });
     }
@@ -644,12 +686,15 @@ async function handle(req, res) {
       const t = user.tenant_id;
       const status = url.searchParams.get('status');
       const q = (url.searchParams.get('q') || '').trim();
-      // 排序字段用白名单映射，绝不把前端输入直接拼进 SQL
-      const SORT_COLUMNS = {
-        id: 't.id', priority: 't.priority', createdAt: 't.created_at',
-        updatedAt: 't.updated_at', slaDueAt: 't.sla_due_at'
-      };
-      const sortKey = SORT_COLUMNS[url.searchParams.get('sort')] ? url.searchParams.get('sort') : 'updatedAt';
+      // 排序字段用白名单映射，绝不把前端输入直接拼进 SQL。
+      // 必须用 Map：普通对象会命中 Object.prototype（constructor / __proto__ / toString 等），
+      // 那些值会被拼进 SQL 造成 500。
+      const SORT_COLUMNS = new Map([
+        ['id', 't.id'], ['priority', 't.priority'], ['createdAt', 't.created_at'],
+        ['updatedAt', 't.updated_at'], ['slaDueAt', 't.sla_due_at']
+      ]);
+      const requestedSort = url.searchParams.get('sort');
+      const sortColumn = SORT_COLUMNS.get(requestedSort) || 't.updated_at';
       const sortDir = url.searchParams.get('dir') === 'asc' ? 'ASC' : 'DESC';
       let where = ' WHERE t.tenant_id = ?';
       const params = [t];
@@ -663,14 +708,14 @@ async function handle(req, res) {
       // 不传 page 时保持返回完整数组，仪表盘/超时/报表等调用方无需改动
       const pageParam = url.searchParams.get('page');
       if (!pageParam) {
-        const rows = db.prepare(`${TICKET_SELECT}${where} ORDER BY ${SORT_COLUMNS[sortKey]} ${sortDir}`).all(...params);
+        const rows = db.prepare(`${TICKET_SELECT}${where} ORDER BY ${sortColumn} ${sortDir}`).all(...params);
         return send(res, 200, rows.map(r => ticketView(r, user)));
       }
       const pageSize = Math.min(100, Math.max(5, Number(url.searchParams.get('pageSize')) || 20));
       const total = Number(db.prepare(`SELECT COUNT(*) n FROM tickets t${where}`).get(...params).n);
       const totalPages = Math.max(1, Math.ceil(total / pageSize));
       const page = Math.min(totalPages, Math.max(1, Number(pageParam) || 1));
-      const rows = db.prepare(`${TICKET_SELECT}${where} ORDER BY ${SORT_COLUMNS[sortKey]} ${sortDir}, t.id DESC LIMIT ? OFFSET ?`)
+      const rows = db.prepare(`${TICKET_SELECT}${where} ORDER BY ${sortColumn} ${sortDir}, t.id DESC LIMIT ? OFFSET ?`)
         .all(...params, pageSize, (page - 1) * pageSize);
       return send(res, 200, {
         items: rows.map(r => ticketView(r, user)),
@@ -683,9 +728,11 @@ async function handle(req, res) {
       const b = await readBody(req);
       const title = text(b.title, LIMITS.title, '标题', { required: true });
       const description = text(b.description, LIMITS.description, '描述');
-      const priority = SLA_HOURS[b.priority] ? b.priority : 'normal';
+      const priority = PRIORITIES.includes(b.priority) ? b.priority : 'normal';
       const category = text(b.category || 'general', 40, '分类') || 'general';
-      const due = new Date(Date.now() + SLA_HOURS[priority] * 3600 * 1000).toISOString();
+      // SLA 截止时间来自租户自己的策略表，设置页改完立即对新建工单生效
+      const policy = slaPolicy(t, priority);
+      const due = new Date(Date.now() + policy.resolveHours * 3600 * 1000).toISOString();
       // 关联客户：优先用显式传入的 customerId，否则按创建人邮箱匹配本租户客户
       let customerId = null;
       if (b.customerId) {
@@ -740,10 +787,12 @@ async function handle(req, res) {
           : '你的工单由客服处理，你只能「确认解决」或「重新打开」' });
       }
       let assigneeId = row.assignee_id;
-      if (b.assigneeId) {
+      if (b.assigneeId !== undefined && b.assigneeId !== null && b.assigneeId !== '') {
         if (!canSeeAll(user)) return send(res, 403, { error: '仅客服与管理员可指派处理人' });
-        const staff = db.prepare('SELECT id FROM users WHERE id = ? AND tenant_id = ?').get(Number(b.assigneeId), t);
-        if (!staff) return send(res, 400, { error: '指派对象不是本租户成员' });
+        // 与批量接口保持一致：只能指派给坐席或管理员，普通用户不能成为处理人
+        const staff = db.prepare("SELECT id FROM users WHERE id = ? AND tenant_id = ? AND role IN ('agent','tenant_admin')")
+          .get(Number(b.assigneeId), t);
+        if (!staff) return send(res, 400, { error: '只能指派给本租户的客服坐席或管理员' });
         assigneeId = staff.id;
       }
       db.prepare('UPDATE tickets SET status = ?, assignee_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
