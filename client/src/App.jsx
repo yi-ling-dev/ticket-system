@@ -10,6 +10,7 @@ function Login({ onLogin }) {
   const [email, setEmail] = useState('admin@acme.com');
   const [password, setPassword] = useState('123456');
   const [loading, setLoading] = useState(false);
+  const [accounts, setAccounts] = useState([]);
   async function doLogin(mail) {
     setLoading(true);
     try {
@@ -20,12 +21,22 @@ function Login({ onLogin }) {
     } catch (err) { toast(err.message, 'error'); }
     finally { setLoading(false); }
   }
-  const identities = [
-    { mail: 'admin@acme.com', label: '租户管理员', desc: '查看租户全部工单', cls: 'admin', ch: '管' },
-    { mail: 'agent@acme.com', label: '客服坐席', desc: '处理工单与内部备注', cls: 'agent', ch: '客' },
-    { mail: 'user@acme.com', label: '普通用户', desc: '仅看自己提交的工单', cls: 'user', ch: '用' },
-    { mail: 'admin@platform.com', label: '平台管理员', desc: '可切换租户视角', cls: 'platform', ch: '平' }
-  ];
+  // 演示身份卡的角色以数据库为准：管理员改了成员角色后，这里会同步显示新角色
+  useEffect(() => { api.demoAccounts().then(setAccounts).catch(() => {}); }, []);
+  const ROLE_CARD = {
+    platform_admin: { label: '平台管理员', desc: '可切换租户视角', cls: 'platform', ch: '平' },
+    tenant_admin: { label: '租户管理员', desc: '查看租户全部工单', cls: 'admin', ch: '管' },
+    agent: { label: '客服坐席', desc: '处理工单与内部备注', cls: 'agent', ch: '客' },
+    user: { label: '普通用户', desc: '仅看自己提交的工单', cls: 'user', ch: '用' },
+  };
+  const identities = accounts.length
+    ? accounts.map(a => ({ mail: a.email, name: a.name, ...(ROLE_CARD[a.role] || ROLE_CARD.user) }))
+    : [
+      { mail: 'admin@acme.com', label: '租户管理员', desc: '查看租户全部工单', cls: 'admin', ch: '管' },
+      { mail: 'agent@acme.com', label: '客服坐席', desc: '处理工单与内部备注', cls: 'agent', ch: '客' },
+      { mail: 'user@acme.com', label: '普通用户', desc: '仅看自己提交的工单', cls: 'user', ch: '用' },
+      { mail: 'admin@platform.com', label: '平台管理员', desc: '可切换租户视角', cls: 'platform', ch: '平' }
+    ];
   return (
     <div className="login-page">
       <div className="login-visual">
@@ -60,7 +71,7 @@ function Login({ onLogin }) {
               {identities.map(i => (
                 <button key={i.mail} onClick={() => doLogin(i.mail)} disabled={loading}>
                   <span className={`demo-icon ${i.cls}`}>{i.ch}</span>
-                  <span className="demo-text"><b>{i.label}</b><small>{i.desc}</small></span>
+                  <span className="demo-text"><b>{i.label}</b><small>{i.name ? `${i.name} · ${i.desc}` : i.desc}</small></span>
                 </button>
               ))}
             </div>

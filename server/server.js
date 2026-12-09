@@ -137,6 +137,20 @@ function canSeeAll(user) {
   return STAFF_ROLES.includes(user.role);
 }
 
+// 全库时间戳统一为 ISO 8601（YYYY-MM-DDTHH:MM:SS.sssZ，固定 24 字符）。
+// 绝不使用 SQLite 的 datetime('now')（19 字符、空格分隔）：两种格式混用会让字符串比较失真。
+const nowIso = () => new Date().toISOString();
+
+// 输出兜底：把历史遗留的其它格式规范成 ISO，避免前端解析成本地时间而偏移 8 小时
+function iso(value) {
+  if (!value) return value;
+  const s = String(value);
+  if (s.length === 24 && s.includes('T')) return s;
+  if (s.length === 19) return `${s.slice(0, 10)}T${s.slice(11, 19)}.000Z`;
+  if (s.length === 20 && s.endsWith('Z')) return `${s.slice(0, 19)}.000Z`;
+  return s;
+}
+
 function isAdmin(user) {
   return ADMIN_ROLES.includes(user.role);
 }
@@ -174,8 +188,8 @@ function resolveUser(payload) {
 }
 
 function logEvent(tenantId, ticketId, action, detail, actorId) {
-  db.prepare('INSERT INTO ticket_events (tenant_id, ticket_id, action, detail, actor_id) VALUES (?, ?, ?, ?, ?)')
-    .run(tenantId, ticketId, action, detail, actorId);
+  db.prepare('INSERT INTO ticket_events (tenant_id, ticket_id, action, detail, actor_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(tenantId, ticketId, action, detail, actorId, nowIso());
 }
 
 function ticketView(row, user) {
@@ -186,9 +200,9 @@ function ticketView(row, user) {
     tenantId: row.tenant_id, creatorId: row.creator_id, creatorName: row.creator_name,
     assigneeId: row.assignee_id, assigneeName: row.assignee_name,
     customerId: row.customer_id ?? null, customerName: row.customer_name ?? null,
-    slaDueAt: row.sla_due_at, isOverdue: !!isOverdue,
+    slaDueAt: iso(row.sla_due_at), isOverdue: !!isOverdue,
     commentCount: row.comment_count ?? 0,
-    createdAt: row.created_at, updatedAt: row.updated_at
+    createdAt: iso(row.created_at), updatedAt: iso(row.updated_at)
   };
 }
 
@@ -205,6 +219,15 @@ async function handle(req, res) {
   const method = req.method;
 
   if (method === 'OPTIONS') return send(res, 204, {});
+
+  // 演示环境的身份卡：返回这些账号在数据库中的真实角色与姓名。
+  // 登录页据此渲染标签，管理员改了成员角色后卡片会同步更新，不会再显示写死的旧角色。
+  if (method === 'GET' && p === '/api/auth/demo-accounts') {
+    const mails = ['admin@acme.com', 'agent@acme.com', 'user@acme.com', 'admin@platform.com'];
+    const rows = db.prepare(`SELECT email, name, role FROM users WHERE email IN (${mails.map(() => '?').join(',')})`).all(...mails);
+    const order = new Map(mails.map((m, i) => [m, i]));
+    return send(res, 200, rows.sort((a, b) => order.get(a.email) - order.get(b.email)));
+  }
 
   if (method === 'POST' && p === '/api/auth/login') {
     const { email: rawEmail, password } = await readBody(req);
@@ -264,7 +287,7 @@ async function handle(req, res) {
         if (r.status !== 'closed') counts.active += r.n;
         if (STATUS[r.status]) counts[r.status] = r.n;
       });
-      counts.overdue = Number(db.prepare(`SELECT COUNT(*) n FROM tickets WHERE tenant_id = ?${own} AND status != 'closed' AND sla_due_at IS NOT NULL AND sla_due_at < datetime('now')`).get(...args).n);
+      counts.overdue = Number(db.prepare(`SELECT COUNT(*) n FROM tickets WHERE tenant_id = ?${own} AND status != 'closed' AND sla_due_at IS NOT NULL AND sla_due_at < ?`).get(...args, nowIso()).n);
       return send(res, 200, counts);
     }
 
@@ -283,7 +306,7 @@ async function handle(req, res) {
         .forEach(r => { byCategory[r.category] = Number(r.n); });
       const rawTrend = {};
       db.prepare(`SELECT substr(created_at, 1, 10) d, COUNT(*) n FROM tickets
-        WHERE tenant_id = ?${own} AND created_at >= datetime('now', '-6 days') GROUP BY d`).all(...args)
+        WHERE tenant_id = ?${own} AND created_at >= ? GROUP BY d`).all(...args, new Date(Date.now() - 6 * 86400000).toISOString())
         .forEach(r => { rawTrend[r.d] = Number(r.n); });
       const trend = [];
       for (let i = 6; i >= 0; i--) {
@@ -315,9 +338,10 @@ async function handle(req, res) {
       }
       if (!wantStatus && !assigneeId) return send(res, 400, { error: '请选择要变更的状态或处理人' });
       const getRow = db.prepare('SELECT id, status FROM tickets WHERE id = ? AND tenant_id = ?');
-      const updStatus = db.prepare("UPDATE tickets SET status = ?, assignee_id = COALESCE(?, assignee_id), updated_at = datetime('now') WHERE id = ? AND tenant_id = ?");
-      const updAssign = db.prepare("UPDATE tickets SET assignee_id = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?");
+      const updStatus = db.prepare('UPDATE tickets SET status = ?, assignee_id = COALESCE(?, assignee_id), updated_at = ? WHERE id = ? AND tenant_id = ?');
+      const updAssign = db.prepare('UPDATE tickets SET assignee_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ?');
       const ok = [], skipped = [];
+      const stamp = nowIso();
       for (const id of ids) {
         const row = getRow.get(id, t);
         if (!row) { skipped.push({ id, reason: '工单不存在或无权访问' }); continue; }
@@ -326,10 +350,10 @@ async function handle(req, res) {
           continue;
         }
         if (wantStatus) {
-          updStatus.run(wantStatus, assigneeId, id, t);
+          updStatus.run(wantStatus, assigneeId, stamp, id, t);
           logEvent(t, id, 'status', `${STATUS[row.status]} → ${STATUS[wantStatus]}（批量）`, user.id);
         } else {
-          updAssign.run(assigneeId, id, t);
+          updAssign.run(assigneeId, stamp, id, t);
           logEvent(t, id, 'assign', `批量指派处理人（批量）`, user.id);
         }
         ok.push(id);
@@ -350,7 +374,7 @@ async function handle(req, res) {
       return send(res, 200, db.prepare(sql).all(...params).map(r => ({
         id: r.id, title: r.title, content: r.content, category: r.category,
         status: r.status, authorName: r.author_name || '系统', views: r.views,
-        createdAt: r.created_at, updatedAt: r.updated_at
+        createdAt: iso(r.created_at), updatedAt: iso(r.updated_at)
       })));
     }
 
@@ -361,8 +385,9 @@ async function handle(req, res) {
       const title = text(b.title, LIMITS.kbTitle, '标题', { required: true });
       const content = text(b.content, LIMITS.kbContent, '内容', { required: true });
       const status = b.status === 'draft' ? 'draft' : 'published';
-      const info = db.prepare(`INSERT INTO kb_articles (tenant_id, title, content, category, status, author_id) VALUES (?, ?, ?, ?, ?, ?)`)
-        .run(t, title, content, text(b.category || 'general', 40, '分类') || 'general', status, user.id);
+      const stamp = nowIso();
+      const info = db.prepare(`INSERT INTO kb_articles (tenant_id, title, content, category, status, author_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(t, title, content, text(b.category || 'general', 40, '分类') || 'general', status, user.id, stamp, stamp);
       return send(res, 201, { id: Number(info.lastInsertRowid) });
     }
 
@@ -375,7 +400,11 @@ async function handle(req, res) {
       if (!canSeeAll(user) && row.status !== 'published') return send(res, 404, { error: '文章不存在' });
       if (method === 'GET') {
         db.prepare('UPDATE kb_articles SET views = views + 1 WHERE id = ? AND tenant_id = ?').run(id, t);
-        return send(res, 200, { ...row, authorName: db.prepare('SELECT name FROM users WHERE id = ?').get(row.author_id)?.name || '系统' });
+        return send(res, 200, {
+          ...row,
+          createdAt: iso(row.created_at), updatedAt: iso(row.updated_at),
+          authorName: db.prepare('SELECT name FROM users WHERE id = ?').get(row.author_id)?.name || '系统'
+        });
       }
       if (method === 'PATCH') {
         if (!canSeeAll(user)) return send(res, 403, { error: '无权限编辑文章' });
@@ -383,8 +412,12 @@ async function handle(req, res) {
         const title = b.title !== undefined ? text(b.title, LIMITS.kbTitle, '标题', { required: true }) : row.title;
         const content = b.content !== undefined ? text(b.content, LIMITS.kbContent, '内容', { required: true }) : row.content;
         const category = b.category !== undefined ? (text(b.category, 40, '分类') || row.category) : row.category;
-        db.prepare(`UPDATE kb_articles SET title = ?, content = ?, category = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`)
-          .run(title, content, category, b.status || row.status, id, t);
+        // 状态只允许 draft / published，非法值直接拒绝，避免写入脏数据导致文章对普通用户永久不可见
+        if (b.status !== undefined && !['draft', 'published'].includes(b.status)) {
+          return send(res, 400, { error: '文章状态只能是草稿或已发布' });
+        }
+        db.prepare(`UPDATE kb_articles SET title = ?, content = ?, category = ?, status = ?, updated_at = ? WHERE id = ? AND tenant_id = ?`)
+          .run(title, content, category, b.status || row.status, nowIso(), id, t);
         return send(res, 200, { ok: true });
       }
       if (method === 'DELETE') {
@@ -415,7 +448,7 @@ async function handle(req, res) {
         return {
           id: r.id, name: r.name, email: r.email, company: r.company, phone: r.phone,
           ticketCount: Number(s.total || 0), openCount: Number(s.open_n || 0), closedCount: Number(s.closed_n || 0),
-          lastActiveAt: s.last_at || null, createdAt: r.created_at
+          lastActiveAt: iso(s.last_at) || null, createdAt: iso(r.created_at)
         };
       }));
     }
@@ -432,7 +465,7 @@ async function handle(req, res) {
       const byStatus = {};
       tickets.forEach(k => { byStatus[k.status] = (byStatus[k.status] || 0) + 1; });
       return send(res, 200, {
-        customer: { id: c.id, name: c.name, email: c.email, company: c.company, phone: c.phone, createdAt: c.created_at },
+        customer: { id: c.id, name: c.name, email: c.email, company: c.company, phone: c.phone, createdAt: iso(c.created_at) },
         tickets, byStatus,
         summary: {
           total: tickets.length,
@@ -480,8 +513,8 @@ async function handle(req, res) {
       const mail = email(b.email);
       const dup = db.prepare('SELECT id FROM customers WHERE tenant_id = ? AND email = ?').get(user.tenant_id, mail);
       if (dup) return send(res, 409, { error: '该邮箱已存在于本租户客户中' });
-      const info = db.prepare('INSERT INTO customers (tenant_id, name, email, company, phone) VALUES (?, ?, ?, ?, ?)')
-        .run(user.tenant_id, name, mail, text(b.company, LIMITS.company, '公司'), text(b.phone, LIMITS.phone, '电话'));
+      const info = db.prepare('INSERT INTO customers (tenant_id, name, email, company, phone, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(user.tenant_id, name, mail, text(b.company, LIMITS.company, '公司'), text(b.phone, LIMITS.phone, '电话'), nowIso());
       const id = Number(info.lastInsertRowid);
       // 新建客户时，把该邮箱用户已提交的工单关联过来
       db.prepare(`UPDATE tickets SET customer_id = ? WHERE tenant_id = ?
@@ -493,7 +526,7 @@ async function handle(req, res) {
     if (method === 'GET' && p === '/api/members') {
       if (!isAdmin(user)) return send(res, 403, { error: '仅管理员可查看团队成员' });
       const rows = db.prepare('SELECT id, name, email, role, created_at FROM users WHERE tenant_id = ? ORDER BY id').all(user.tenant_id);
-      return send(res, 200, rows.map(r => ({ id: r.id, name: r.name, email: r.email, role: r.role, createdAt: r.created_at })));
+      return send(res, 200, rows.map(r => ({ id: r.id, name: r.name, email: r.email, role: r.role, createdAt: iso(r.created_at) })));
     }
 
     const memberRoleMatch = p.match(/^\/api\/members\/(\d+)\/role$/);
@@ -542,42 +575,43 @@ async function handle(req, res) {
       if (!canSeeAll(user)) return send(res, 403, { error: '仅客服与管理员可查看运营报表' });
       const t = user.tenant_id;
       const days = Math.min(365, Math.max(1, Number(url.searchParams.get('days')) || 30));
-      const since = `datetime('now', '-${days} days')`;
-      const scope = `tk.tenant_id = ? AND tk.created_at >= ${since}`;
+      const now = nowIso();
+      const since = new Date(Date.now() - days * 86400000).toISOString();
+      const scope = `tk.tenant_id = ? AND tk.created_at >= ?`;
       const byAgent = db.prepare(`SELECT u.id, u.name,
         COUNT(*) n,
         SUM(CASE WHEN tk.status = 'closed' THEN 1 ELSE 0 END) closed_n,
         AVG(CASE WHEN tk.status = 'closed' THEN (julianday(tk.updated_at) - julianday(tk.created_at)) * 24 END) res_h,
         AVG((julianday((SELECT MIN(c.created_at) FROM ticket_comments c WHERE c.ticket_id = tk.id)) - julianday(tk.created_at)) * 24) fr_h
         FROM tickets tk JOIN users u ON u.id = tk.assignee_id
-        WHERE ${scope} GROUP BY u.id ORDER BY n DESC`).all(t)
+        WHERE ${scope} GROUP BY u.id ORDER BY n DESC`).all(t, since)
         .map(r => ({
           id: r.id, name: r.name, total: Number(r.n), closed: Number(r.closed_n),
           resolutionHours: r.res_h != null ? Math.round(Number(r.res_h) * 10) / 10 : null,
           firstResponseHours: r.fr_h != null ? Math.round(Number(r.fr_h) * 10) / 10 : null,
           closeRate: Number(r.n) ? Math.round((Number(r.closed_n) / Number(r.n)) * 100) : 0
         }));
-      const byCategory = db.prepare(`SELECT category, COUNT(*) n FROM tickets tk WHERE ${scope} GROUP BY category ORDER BY n DESC`).all(t)
+      const byCategory = db.prepare(`SELECT category, COUNT(*) n FROM tickets tk WHERE ${scope} GROUP BY category ORDER BY n DESC`).all(t, since)
         .map(r => ({ category: r.category, count: Number(r.n) }));
-      const byPriority = db.prepare(`SELECT priority, COUNT(*) n FROM tickets tk WHERE ${scope} GROUP BY priority`).all(t)
+      const byPriority = db.prepare(`SELECT priority, COUNT(*) n FROM tickets tk WHERE ${scope} GROUP BY priority`).all(t, since)
         .map(r => ({ priority: r.priority, count: Number(r.n) }));
-      const byStatus = db.prepare(`SELECT status, COUNT(*) n FROM tickets tk WHERE ${scope} GROUP BY status`).all(t)
+      const byStatus = db.prepare(`SELECT status, COUNT(*) n FROM tickets tk WHERE ${scope} GROUP BY status`).all(t, since)
         .map(r => ({ status: r.status, count: Number(r.n) }));
       const resolution = db.prepare(`SELECT AVG(julianday(updated_at) - julianday(created_at)) h FROM tickets tk
-        WHERE ${scope} AND tk.status = 'closed'`).get(t).h;
+        WHERE ${scope} AND tk.status = 'closed'`).get(t, since).h;
       const backlog = db.prepare(`SELECT COUNT(*) n FROM tickets tk WHERE tk.tenant_id = ? AND tk.status != 'closed'`).get(t).n;
       const overdue = db.prepare(`SELECT COUNT(*) n FROM tickets tk WHERE tk.tenant_id = ? AND tk.status != 'closed'
-        AND tk.sla_due_at IS NOT NULL AND tk.sla_due_at < datetime('now')`).get(t).n;
+        AND tk.sla_due_at IS NOT NULL AND tk.sla_due_at < ?`).get(t, now).n;
       const firstResponse = db.prepare(`SELECT AVG((julianday((SELECT MIN(c.created_at) FROM ticket_comments c WHERE c.ticket_id = tk.id)) - julianday(tk.created_at)) * 24) h
-        FROM tickets tk WHERE ${scope} AND EXISTS (SELECT 1 FROM ticket_comments c WHERE c.ticket_id = tk.id)`).get(t).h;
-      const total = db.prepare(`SELECT COUNT(*) n FROM tickets tk WHERE ${scope}`).get(t).n;
-      const closedTotal = db.prepare(`SELECT COUNT(*) n FROM tickets tk WHERE ${scope} AND tk.status = 'closed'`).get(t).n;
-      const onTime = db.prepare(`SELECT COUNT(*) n FROM tickets tk WHERE ${scope} AND tk.status = 'closed' AND tk.updated_at <= tk.sla_due_at`).get(t).n;
+        FROM tickets tk WHERE ${scope} AND EXISTS (SELECT 1 FROM ticket_comments c WHERE c.ticket_id = tk.id)`).get(t, since).h;
+      const total = db.prepare(`SELECT COUNT(*) n FROM tickets tk WHERE ${scope}`).get(t, since).n;
+      const closedTotal = db.prepare(`SELECT COUNT(*) n FROM tickets tk WHERE ${scope} AND tk.status = 'closed'`).get(t, since).n;
+      const onTime = db.prepare(`SELECT COUNT(*) n FROM tickets tk WHERE ${scope} AND tk.status = 'closed' AND tk.updated_at <= tk.sla_due_at`).get(t, since).n;
       const rawTrend = {};
-      db.prepare(`SELECT substr(created_at, 1, 10) d, COUNT(*) n FROM tickets tk WHERE ${scope} GROUP BY d`).all(t)
+      db.prepare(`SELECT substr(created_at, 1, 10) d, COUNT(*) n FROM tickets tk WHERE ${scope} GROUP BY d`).all(t, since)
         .forEach(r => { rawTrend[r.d] = Number(r.n); });
       const rawClosed = {};
-      db.prepare(`SELECT substr(updated_at, 1, 10) d, COUNT(*) n FROM tickets tk WHERE ${scope} AND tk.status = 'closed' GROUP BY d`).all(t)
+      db.prepare(`SELECT substr(updated_at, 1, 10) d, COUNT(*) n FROM tickets tk WHERE ${scope} AND tk.status = 'closed' GROUP BY d`).all(t, since)
         .forEach(r => { rawClosed[r.d] = Number(r.n); });
       const span = Math.min(days, 14);
       const trend = [];
@@ -587,7 +621,7 @@ async function handle(req, res) {
       }
       const topCustomers = db.prepare(`SELECT c.id, c.name, c.company, COUNT(*) n
         FROM tickets tk JOIN customers c ON c.id = tk.customer_id AND c.tenant_id = tk.tenant_id
-        WHERE ${scope} GROUP BY c.id ORDER BY n DESC LIMIT 8`).all(t)
+        WHERE ${scope} GROUP BY c.id ORDER BY n DESC LIMIT 8`).all(t, since)
         .map(r => ({ id: r.id, name: r.name, company: r.company, count: Number(r.n) }));
       return send(res, 200, {
         days, byAgent, byCategory, byPriority, byStatus, trend, topCustomers,
@@ -620,7 +654,8 @@ async function handle(req, res) {
       let where = ' WHERE t.tenant_id = ?';
       const params = [t];
       if (status === 'overdue') {
-        where += " AND t.status != 'closed' AND t.sla_due_at IS NOT NULL AND t.sla_due_at < datetime('now')";
+        where += " AND t.status != 'closed' AND t.sla_due_at IS NOT NULL AND t.sla_due_at < ?";
+        params.push(nowIso());
       } else if (status && STATUS[status]) { where += ' AND t.status = ?'; params.push(status); }
       if (!canSeeAll(user)) { where += ' AND t.creator_id = ?'; params.push(user.id); }
       if (q) { where += ' AND (t.title LIKE ? OR t.description LIKE ?)'; params.push(`%${q}%`, `%${q}%`); }
@@ -661,9 +696,9 @@ async function handle(req, res) {
         customerId = db.prepare('SELECT id FROM customers WHERE tenant_id = ? AND email = ?').get(t, user.email)?.id ?? null;
       }
       const info = db.prepare(`INSERT INTO tickets
-        (tenant_id, title, description, category, priority, status, creator_id, customer_id, sla_due_at)
-        VALUES (?, ?, ?, ?, ?, 'new', ?, ?, ?)`)
-        .run(t, title, description, category, priority, user.id, customerId, due);
+        (tenant_id, title, description, category, priority, status, creator_id, customer_id, sla_due_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?)`)
+        .run(t, title, description, category, priority, user.id, customerId, due, nowIso(), nowIso());
       const id = Number(info.lastInsertRowid);
       logEvent(t, id, 'created', '工单创建', user.id);
       return send(res, 201, { id });
@@ -686,8 +721,8 @@ async function handle(req, res) {
       if (!canSeeAll(user)) events = events.filter(e => e.action !== 'note');
       return send(res, 200, {
         ticket: ticketView(row, user),
-        comments: comments.map(c => ({ ...c, isInternal: !!c.is_internal })),
-        events
+        comments: comments.map(c => ({ ...c, createdAt: iso(c.created_at), isInternal: !!c.is_internal })),
+        events: events.map(e => ({ ...e, createdAt: iso(e.created_at) }))
       });
     }
 
@@ -711,8 +746,8 @@ async function handle(req, res) {
         if (!staff) return send(res, 400, { error: '指派对象不是本租户成员' });
         assigneeId = staff.id;
       }
-      db.prepare('UPDATE tickets SET status = ?, assignee_id = ?, updated_at = datetime(\'now\') WHERE id = ? AND tenant_id = ?')
-        .run(b.status, assigneeId, id, t);
+      db.prepare('UPDATE tickets SET status = ?, assignee_id = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .run(b.status, assigneeId, nowIso(), id, t);
       logEvent(t, id, 'status', `${STATUS[row.status]} → ${STATUS[b.status]}`, user.id);
       return send(res, 200, { ok: true });
     }
@@ -726,11 +761,12 @@ async function handle(req, res) {
       const ticket = db.prepare('SELECT id, creator_id FROM tickets WHERE id = ? AND tenant_id = ?').get(id, t);
       if (!ticket || !canAccessTicket(user, ticket)) return send(res, 404, { error: '工单不存在或无权访问' });
       const isInternal = b.isInternal && canSeeAll(user) ? 1 : 0;
-      db.prepare('INSERT INTO ticket_comments (tenant_id, ticket_id, author_id, content, is_internal) VALUES (?, ?, ?, ?, ?)')
-        .run(t, id, user.id, content, isInternal);
+      const stamp = nowIso();
+      db.prepare('INSERT INTO ticket_comments (tenant_id, ticket_id, author_id, content, is_internal, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(t, id, user.id, content, isInternal, stamp);
       if (isInternal) logEvent(t, id, 'note', '添加内部备注', user.id);
       else logEvent(t, id, 'comment', '添加回复', user.id);
-      db.prepare('UPDATE tickets SET updated_at = datetime(\'now\') WHERE id = ? AND tenant_id = ?').run(id, t);
+      db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ? AND tenant_id = ?').run(stamp, id, t);
       return send(res, 201, { ok: true });
     }
 
@@ -741,8 +777,8 @@ async function handle(req, res) {
         (SELECT COUNT(*) FROM tickets k WHERE k.tenant_id = t.id) AS ticket_count,
         (SELECT COUNT(*) FROM tickets k WHERE k.tenant_id = t.id AND k.status != 'closed') AS open_count,
         (SELECT COUNT(*) FROM tickets k WHERE k.tenant_id = t.id AND k.status != 'closed'
-          AND k.sla_due_at IS NOT NULL AND k.sla_due_at < datetime('now')) AS overdue_count
-        FROM tenants t ORDER BY t.id`).all();
+          AND k.sla_due_at IS NOT NULL AND k.sla_due_at < ?) AS overdue_count
+        FROM tenants t ORDER BY t.id`).all(nowIso());
       return send(res, 200, tenants.map(r => ({
         id: r.id, name: r.name, slug: r.slug, plan: r.plan,
         memberCount: Number(r.member_count), ticketCount: Number(r.ticket_count),

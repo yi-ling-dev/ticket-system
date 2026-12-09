@@ -130,6 +130,8 @@ function migrate() {
     console.log(`[migrate] 清理重复客户 ${d.email}（${removed.changes} 条）`);
   }
 
+  normalizeTimestamps();
+
   // 索引放在迁移之后创建：旧库的 tickets 表可能还没有 customer_id 列
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_tickets_tenant_status ON tickets(tenant_id, status);
@@ -144,6 +146,32 @@ function migrate() {
     CREATE INDEX IF NOT EXISTS idx_customers_tenant ON customers(tenant_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_tenant_email ON customers(tenant_id, email);
   `);
+}
+
+// 全库时间戳统一为 ISO 8601（YYYY-MM-DDTHH:MM:SS.sssZ，固定 24 字符）。
+// 历史原因：表默认值 datetime('now') 写入 19 字符的空格格式，而 JS 用 toISOString() 写入 24 字符的 ISO 格式。
+// 两种格式混在一起做字符串比较时 'T'(0x54) > ' '(0x20)，会让排序、超时判定、SLA 达成率全部出错；
+// 长度不同（19 vs 24）也会让字典序与时间序不一致。统一成等长 ISO 后，字典序即时间序。
+const TIME_COLUMNS = [
+  ['tenants', 'created_at'], ['users', 'created_at'],
+  ['tickets', 'created_at'], ['tickets', 'updated_at'], ['tickets', 'sla_due_at'],
+  ['ticket_comments', 'created_at'], ['ticket_events', 'created_at'],
+  ['kb_articles', 'created_at'], ['kb_articles', 'updated_at'],
+  ['customers', 'created_at'],
+];
+
+function normalizeTimestamps() {
+  let total = 0;
+  for (const [table, col] of TIME_COLUMNS) {
+    const info = db.prepare(`UPDATE ${table} SET ${col} = CASE
+        WHEN length(${col}) = 19 THEN substr(${col}, 1, 10) || 'T' || substr(${col}, 12, 8) || '.000Z'
+        WHEN length(${col}) = 20 THEN substr(${col}, 1, 19) || '.000Z'
+        ELSE ${col}
+      END
+      WHERE ${col} IS NOT NULL AND length(${col}) IN (19, 20)`).run();
+    total += Number(info.changes);
+  }
+  if (total) console.log(`[migrate] 时间戳已统一为 ISO 8601：${total} 处`);
 }
 
 migrate();
@@ -169,18 +197,18 @@ function seed() {
   if (count > 0) return false;
 
   const now = new Date().toISOString();
-  const insertTenant = db.prepare('INSERT INTO tenants (name, slug, plan) VALUES (?, ?, ?)');
-  const t1 = Number(insertTenant.run('Acme 科技', 'acme', 'pro').lastInsertRowid);
-  const t2 = Number(insertTenant.run('BlueCorp', 'bluecorp', 'starter').lastInsertRowid);
+  const insertTenant = db.prepare('INSERT INTO tenants (name, slug, plan, created_at) VALUES (?, ?, ?, ?)');
+  const t1 = Number(insertTenant.run('Acme 科技', 'acme', 'pro', now).lastInsertRowid);
+  const t2 = Number(insertTenant.run('BlueCorp', 'bluecorp', 'starter', now).lastInsertRowid);
 
   const pw = hashPassword('123456');
-  const insertUser = db.prepare('INSERT INTO users (tenant_id, email, name, password_hash, role) VALUES (?, ?, ?, ?, ?)');
-  insertUser.run(null, 'admin@platform.com', '平台管理员', pw, 'platform_admin');
-  const u1 = Number(insertUser.run(t1, 'admin@acme.com', '张管理', pw, 'tenant_admin').lastInsertRowid);
-  const u2 = Number(insertUser.run(t1, 'agent@acme.com', '李客服', pw, 'agent').lastInsertRowid);
-  const u3 = Number(insertUser.run(t1, 'user@acme.com', '王用户', pw, 'user').lastInsertRowid);
-  insertUser.run(t2, 'admin@bluecorp.com', '赵管理', pw, 'tenant_admin');
-  const u5 = Number(insertUser.run(t2, 'agent@bluecorp.com', '钱客服', pw, 'agent').lastInsertRowid);
+  const insertUser = db.prepare('INSERT INTO users (tenant_id, email, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+  insertUser.run(null, 'admin@platform.com', '平台管理员', pw, 'platform_admin', now);
+  const u1 = Number(insertUser.run(t1, 'admin@acme.com', '张管理', pw, 'tenant_admin', now).lastInsertRowid);
+  const u2 = Number(insertUser.run(t1, 'agent@acme.com', '李客服', pw, 'agent', now).lastInsertRowid);
+  const u3 = Number(insertUser.run(t1, 'user@acme.com', '王用户', pw, 'user', now).lastInsertRowid);
+  insertUser.run(t2, 'admin@bluecorp.com', '赵管理', pw, 'tenant_admin', now);
+  const u5 = Number(insertUser.run(t2, 'agent@bluecorp.com', '钱客服', pw, 'agent', now).lastInsertRowid);
 
   const insertTicket = db.prepare(`INSERT INTO tickets
     (tenant_id, title, description, category, priority, status, creator_id, assignee_id, sla_due_at, created_at, updated_at)

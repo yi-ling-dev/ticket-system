@@ -481,8 +481,12 @@ export function Settings({ user }) {
   }, [isPlatform]);
 
   async function changeRole(id, role) {
-    try { await api.updateMemberRole(id, role); toast('角色已更新', 'success'); setMembers(m => m.map(x => x.id === id ? { ...x, role } : x)); }
-    catch (err) { toast(err.message, 'error'); }
+    const target = members.find(m => m.id === id);
+    try {
+      await api.updateMemberRole(id, role);
+      setMembers(m => m.map(x => x.id === id ? { ...x, role } : x));
+      toast(`${target?.name || '成员'}的角色已改为「${ROLE_LABEL[role] || role}」，该成员下次登录即生效`, 'success');
+    } catch (err) { toast(err.message, 'error'); }
   }
   async function saveSla(e) {
     e.preventDefault(); setSaving(true);

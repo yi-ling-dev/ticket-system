@@ -1,11 +1,12 @@
 import React from 'react';
-import { Icon, StatusBadge, PriorityTag, STATUS_LABEL, STATUS_ORDER, STATUS_TONE, CATEGORY_LABEL, isStaffRole, fmt } from './shared.jsx';
+import { Icon, StatusBadge, PriorityTag, STATUS_LABEL, STATUS_ORDER, STATUS_TONE, CATEGORY_LABEL, isStaffRole, fmt, parseTime } from './shared.jsx';
 
 export function Dashboard({ stats, analytics, tickets, user, onOpenTicket, onNavigate, onNew }) {
   const trendMax = Math.max(1, ...(analytics?.trend || []).map(d => d.count));
   const statusTotal = STATUS_ORDER.reduce((s, k) => s + (analytics?.byStatus?.[k] || 0), 0) || 1;
   const urgentList = tickets.filter(t => t.priority === 'urgent' || t.priority === 'high').slice(0, 5);
-  const recent = [...tickets].sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt)).slice(0, 5);
+  // 统一按 UTC 解析后再比较，否则不同格式的时间戳会排出错误顺序
+  const recent = [...tickets].sort((a, b) => (parseTime(b.updatedAt)?.getTime() || 0) - (parseTime(a.updatedAt)?.getTime() || 0)).slice(0, 5);
   const staff = isStaffRole(user.role);
 
   const kpis = [
@@ -55,19 +56,22 @@ export function Dashboard({ stats, analytics, tickets, user, onOpenTicket, onNav
         <div className="panel dash-side">
           <div className="panel-head"><h3>状态分布</h3></div>
           <div className="donut-wrap">
-            <svg viewBox="0 0 42 42" className="donut">
-              {(() => {
-                let offset = 25;
-                return STATUS_ORDER.map(k => {
-                  const n = analytics?.byStatus?.[k] || 0;
-                  const pct = (n / statusTotal) * 100;
-                  const seg = <circle key={k} cx="21" cy="21" r="15.915" fill="transparent" stroke={`var(--tone-${STATUS_TONE[k]})`} strokeWidth="5" strokeDasharray={`${pct} ${100 - pct}`} strokeDashoffset={offset} />;
-                  offset -= pct;
-                  return seg;
-                });
-              })()}
-              <text x="21" y="21.5" textAnchor="middle" className="donut-num">{statusTotal}</text>
-            </svg>
+            <div className="donut-box">
+              <svg viewBox="0 0 42 42" className="donut">
+                {(() => {
+                  let offset = 25;
+                  return STATUS_ORDER.map(k => {
+                    const n = analytics?.byStatus?.[k] || 0;
+                    const pct = (n / statusTotal) * 100;
+                    const seg = <circle key={k} cx="21" cy="21" r="15.915" fill="transparent" stroke={`var(--tone-${STATUS_TONE[k]})`} strokeWidth="5" strokeDasharray={`${pct} ${100 - pct}`} strokeDashoffset={offset} />;
+                    offset -= pct;
+                    return seg;
+                  });
+                })()}
+              </svg>
+              {/* 中心数字用 HTML 层绝对居中，避免 SVG <text> 基线导致的上下偏移 */}
+              <div className="donut-center">{STATUS_ORDER.reduce((s, k) => s + (analytics?.byStatus?.[k] || 0), 0)}</div>
+            </div>
             <div className="donut-legend">
               {STATUS_ORDER.map(k => (
                 <button key={k} className="legend-row" onClick={() => onNavigate('tickets')}>

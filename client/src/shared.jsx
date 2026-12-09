@@ -39,9 +39,20 @@ export function canAccessPage(role, key) {
   return isAdminRole(role);
 }
 
+// 后端统一返回 ISO 8601（带 Z 的 UTC）。这里做兜底：
+// 若遇到历史遗留的空格格式或缺少时区标识的字符串，一律按 UTC 解析，
+// 否则 new Date('2026-12-09 12:00:00') 会被当成本地时间，显示比实际早 8 小时。
+export function parseTime(value) {
+  if (!value) return null;
+  const s = String(value).trim().replace(' ', 'T');
+  const hasZone = /[Zz]$|[+-]\d{2}:?\d{2}$/.test(s);
+  const d = new Date(hasZone ? s : `${s}Z`);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 export function fmt(iso) {
-  if (!iso) return '-';
-  const d = new Date(iso.replace(' ', 'T'));
+  const d = parseTime(iso);
+  if (!d) return '-';
   return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
