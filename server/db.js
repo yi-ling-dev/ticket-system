@@ -166,7 +166,7 @@ function verifyPassword(password, stored) {
 
 function seed() {
   const count = Number(db.prepare('SELECT COUNT(*) AS n FROM tenants').get().n);
-  if (count > 0) return;
+  if (count > 0) return false;
 
   const now = new Date().toISOString();
   const insertTenant = db.prepare('INSERT INTO tenants (name, slug, plan) VALUES (?, ?, ?)');
@@ -238,10 +238,11 @@ function seed() {
     insertSla.run(t1, p, r, s);
     insertSla.run(t2, p, r, s);
   });
+  return true;
 }
 
-seed();
-// 种子数据里客户晚于工单插入，新库需要再回填一次关联
-linkTicketsToCustomers();
+const seeded = seed();
+// 种子数据里客户晚于工单插入，只有新库才需要再回填一次关联
+if (seeded) linkTicketsToCustomers();
 
 module.exports = { db, hashPassword, verifyPassword };
